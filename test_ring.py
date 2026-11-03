@@ -11,11 +11,24 @@ means the ring arithmetic is wrong -- nothing else.
 import math
 
 import node as node_mod
-from node import M, RING, ChordNode, LOCAL_NODES, hash_id, in_open, in_half_open
+from node import M, RING, ChordNode, hash_id, in_open, in_half_open
 
 # The static ring from the plan.  Chosen IDs, not hashed, so the expected
 # answers are obvious by eye.
 IDS = [1, 8, 14, 21, 32, 38, 42, 48, 51, 56]
+
+# These checks run the whole ring inside one process, so there are no sockets
+# to talk to.  We replace node.call with a local dispatch by address: the ring
+# arithmetic is identical either way, and we get to test it without starting
+# ten servers.
+LOCAL_NODES = {}                        # address -> ChordNode
+
+
+def local_call(ref, method, *args):
+    return getattr(LOCAL_NODES[ref.address], method)(*args)
+
+
+node_mod.call = local_call
 
 
 def test_intervals():

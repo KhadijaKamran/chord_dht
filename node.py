@@ -1,11 +1,24 @@
 """
 node.py -- a single Chord DHT node.
 
-Stage 1: ring arithmetic and lookup. No networking and no threads yet.
+Stage 2: each node is its own process with an XML-RPC server, and nodes can
+join a ring.  No background repair threads yet (Stage 3) and no locks.
+
+    python node.py --port 5001                          # start a new ring
+    python node.py --port 5002 --join 127.0.0.1:5001    # join that ring
 """
 
+import argparse
 import hashlib
+import itertools
+import logging
+import socketserver
+import sys
+import threading
+import time
+import xmlrpc.client
 from collections import namedtuple
+from xmlrpc.server import SimpleXMLRPCServer
 
 # --------------------------------------------------------------- constants
 
@@ -59,18 +72,52 @@ def in_half_open(x, a, b):
 
 # ------------------------------------------------------------ remote calls
 #
-# Every call to another node goes through call().  In Stage 1 all nodes live
-# in this one process, so a "remote" call is a plain method lookup by
-# address.  Stage 2 replaces only the body of this function with real
-# XML-RPC, and Stage 6 adds timeouts in the same one place.  That is why
-# this seam exists: one function to change, instead of a dozen call sites.
-
-LOCAL_NODES = {}                    # address -> ChordNode
+# Every call to another node goes through call().  Stage 1 dispatched these
+# locally; now it is real XML-RPC over a socket.  Stage 6 adds timeouts and
+# dead-node handling here -- one function body instead of a dozen call sites.
 
 
 def call(ref, method, *args):
-    """Invoke `method` on the node identified by `ref`."""
-    return getattr(LOCAL_NODES[ref.address], method)(*args)
+    """Invoke `method` on the node identified by `ref`, over XML-RPC."""
+    with xmlrpc.client.ServerProxy("http://%s/" % ref.address,
+                                   allow_none=True) as proxy:
+        return getattr(proxy, method)(*args)
+
+
+def as_ref(value):
+    """Rebuild a NodeRef from what XML-RPC gives us (a 2-element list).
+
+    Everything arriving from the wire goes through here, so the rest of the
+    code only ever sees a NodeRef or None.
+    """
+    if value is None:
+        return None
+    return NodeRef(int(value[0]), str(value[1]))
+
+
+def pack(value):
+    """Convert a NodeRef into something XML-RPC can actually marshal.
+
+    xmlrpc's Marshaller dispatches on the *exact* type of a value, so a
+    namedtuple is not recognised as a tuple -- it raises "cannot marshal
+    NodeRef objects".  Everything leaving this process goes through here.
+    """
+    if isinstance(value, NodeRef):
+        return list(value)
+    return value
+
+
+def rpc_method(fn):
+    """Adapt one of ChordNode's methods for the wire.
+
+    This is the whole serialisation boundary: `pack` on the way out, `as_ref`
+    on the way in.  Keeping it here means every method inside ChordNode can
+    take and return real NodeRefs and never think about XML-RPC.
+    """
+    def wrapper(*args):
+        return pack(fn(*args))
+    wrapper.__name__ = fn.__name__
+    return wrapper
 
 
 # ---------------------------------------------------------------- the node
@@ -90,7 +137,33 @@ class ChordNode:
         self.finger = [self.ref] * M        # finger[i] covers id + 2**i
         self.successor_list = [self.ref]    # up to SUCCESSOR_LIST_LEN entries
 
-    # ---- plain reads, later exposed over RPC --------------------------
+    # ---- logging ------------------------------------------------------
+    #
+    # Format: [node <id>][<thread name>] message.  The thread name is the
+    # whole point: it tells us which thread touched the state.
+
+    def log(self, message, *args):
+        logging.info("[node %d][%s] " + message, self.id,
+                     threading.current_thread().name, *args)
+
+    # ---- state changes, always logged ---------------------------------
+    #
+    # Every successor/predecessor change goes through these two methods, so
+    # no pointer can move without leaving a line in the log.
+
+    def set_successor(self, ref):
+        if ref != self.successor:
+            self.log("successor %s -> %s", self.successor.id, ref.id)
+            self.successor = ref
+
+    def set_predecessor(self, ref):
+        if ref != self.predecessor:
+            old = self.predecessor.id if self.predecessor else "-"
+            new = ref.id if ref else "-"
+            self.log("predecessor %s -> %s", old, new)
+            self.predecessor = ref
+
+    # ---- RPC methods: plain reads -------------------------------------
 
     def get_successor(self):
         return self.successor
@@ -98,7 +171,23 @@ class ChordNode:
     def get_predecessor(self):
         return self.predecessor
 
-    # ---- lookup -------------------------------------------------------
+    def ping(self):
+        """Liveness check.  Returns our id, so the caller learns who we are."""
+        return self.id
+
+    def get_state(self):
+        """Everything a human or a test wants to see, as plain data."""
+        return {
+            "id": self.id,
+            "address": self.address,
+            "successor": list(self.successor),
+            "predecessor": list(self.predecessor) if self.predecessor else None,
+            "successor_list": [list(r) for r in self.successor_list],
+            "fingers": [[i, (self.id + 2 ** i) % RING, self.finger[i].id]
+                        for i in range(M)],
+        }
+
+    # ---- RPC methods: lookup ------------------------------------------
 
     def closest_preceding_finger(self, key):
         """The closest node we know about that still precedes key.
@@ -108,7 +197,7 @@ class ChordNode:
         """
         for i in range(M - 1, -1, -1):
             f = self.finger[i]
-            if f is not None and in_open(f.id, self.id, key):
+            if f is not None and in_open(f.id, self.id, key): # is f between self.id and key?
                 return f
         return self.ref                     # we know nobody better than us
 
@@ -125,5 +214,109 @@ class ChordNode:
         nxt = self.closest_preceding_finger(key)
         if nxt.id == self.id:
             return succ                     # no better hop; stop here
-        # Recursive forwarding: we ask nxt and pass its answer back.
-        return call(nxt, "find_successor", key)
+        # Recursive forwarding: we ask nxt and pass its answer back.  Note
+        # that our request thread stays blocked while nxt works.
+        return as_ref(call(nxt, "find_successor", key))
+
+    # ---- RPC methods: ring membership ---------------------------------
+
+    def notify(self, value):
+        """Someone claims to be our predecessor.  Believe them if they are
+        closer to us than whoever we currently think it is."""
+        ref = as_ref(value)
+        pred = self.predecessor
+        if pred is None or in_open(ref.id, pred.id, self.id):
+            self.set_predecessor(ref)
+
+    # ---- joining ------------------------------------------------------
+
+    def create(self):
+        """Start a new ring: we are alone, so we are our own successor."""
+        self.log("created a new ring, alone")
+
+    def join(self, bootstrap_address):
+        """Join an existing ring through any node already in it."""
+        # We know the bootstrap node's address but not its id, so ask.
+        boot = NodeRef(call(NodeRef(-1, bootstrap_address), "ping"),
+                       bootstrap_address)
+        self.log("joining via node %d at %s", boot.id, bootstrap_address)
+
+        succ = as_ref(call(boot, "find_successor", self.id))
+        if succ.id == self.id:
+            self.log("WARNING id %d is already taken; use --id to pick another",
+                     self.id)
+        self.set_successor(succ)
+
+        # Tell our successor we exist, so it can point back at us.  Without
+        # this nobody in the ring would know about us at all.
+        call(succ, "notify", list(self.ref))
+        # NOTE: our successor's *old* predecessor still points past us.  Until
+        # Stage 3's stabilize loop exists, the ring stays wrong.
+
+
+# ---------------------------------------------------------- the RPC server
+
+
+class RPCServer(socketserver.ThreadingMixIn, SimpleXMLRPCServer):
+    """An XML-RPC server that handles each request on its own thread."""
+
+    daemon_threads = True       # request threads must not block process exit
+    allow_reuse_address = True  # restart on the same port without waiting
+    _counter = itertools.count(1)
+
+    def process_request_thread(self, request, client_address):
+        # Name request threads rpc-1, rpc-2, ... so the logs stay readable.
+        threading.current_thread().name = "rpc-%d" % next(self._counter)
+        super().process_request_thread(request, client_address)
+
+
+# ----------------------------------------------------------------- startup
+
+
+def main():
+    parser = argparse.ArgumentParser(description="A Chord DHT node.")
+    parser.add_argument("--port", type=int, required=True)
+    parser.add_argument("--join", metavar="ADDRESS",
+                        help="address of a node already in the ring")
+    parser.add_argument("--id", type=int, dest="node_id",
+                        help="override the hashed id (demos and tests)")
+    args = parser.parse_args()
+
+    logging.basicConfig(level=logging.INFO, stream=sys.stdout,
+                        format="%(asctime)s.%(msecs)03d %(message)s",
+                        datefmt="%H:%M:%S")
+
+    address = "127.0.0.1:%d" % args.port
+    node = ChordNode(address, node_id=args.node_id)
+
+    server = RPCServer(("127.0.0.1", args.port), allow_none=True,
+                       logRequests=False)
+    # Register only the methods that are part of the protocol, rather than
+    # exposing every public method on the object.
+    for name in ("get_successor", "get_predecessor", "find_successor",
+                 "notify", "ping", "get_state"):
+        server.register_function(rpc_method(getattr(node, name)), name)
+
+    # The server runs in its own thread so the main thread can do the join
+    # and then stay alive.  Peers can reach us from this moment on.
+    threading.Thread(target=server.serve_forever, name="rpc-accept",
+                     daemon=True).start()
+    node.log("listening on %s", address)
+
+    if args.join:
+        node.join(args.join)
+    else:
+        node.create()
+
+    # Stage 3 replaces this idle loop with the stabilize / fix_fingers
+    # threads.  time.sleep is used rather than a blocking wait because it is
+    # reliably interruptible by Ctrl+C on Windows.
+    try:
+        while True:
+            time.sleep(0.5)
+    except KeyboardInterrupt:
+        node.log("shutting down")
+
+
+if __name__ == "__main__":
+    main()

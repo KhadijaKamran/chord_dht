@@ -24,8 +24,16 @@ python node.py --port 5001
 Start more nodes, each joining through any node already in the ring:
 
 ```powershell
-python node.py --port 5002 --join 127.0.0.1:5001
-python node.py --port 5003 --join 127.0.0.1:5001
+python node.py --port 5004 --join 127.0.0.1:5001
+python node.py --port 5005 --join 127.0.0.1:5001
+```
+
+A node's ID is `SHA-1(address) mod 64`. With only 64 slots, some ports
+collide — **5002 and 5003 both hash to ID 55** (see BUG-2), so the demos use
+5001, 5004, 5005, 5006, 5007 (IDs 24, 23, 6, 5, 14). To pick IDs yourself:
+
+```powershell
+python node.py --port 5001 --id 10
 ```
 
 Inspect the ring from another window:
