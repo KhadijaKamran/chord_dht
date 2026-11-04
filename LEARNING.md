@@ -695,3 +695,121 @@ can block.
 
 > Arm your diagnostics before any code that can block. A debug hook placed
 > after the risky operation only works when nothing goes wrong.
+
+## Stage 5 — Correct locking  `[v3-correct-locking]`
+
+**Built:** the copy / release / call / re-acquire / re-check / write pattern,
+applied to `stabilize_once`, `fix_fingers_once` and `find_successor`; `notify`
+left as one locked read-check-write; `RLock` reverted to `Lock`.
+
+**Result:** both Stage 3's race and all of Stage 4's deadlocks gone, verified
+by re-running the original scenarios.
+
+### The pattern
+
+```python
+def stabilize_once(self):
+    with self.lock:                                  # 1. copy
+        succ = self.successor
+
+    x = as_ref(call(succ, "get_predecessor"))        # 2. call, nothing held
+
+    with self.lock:                                  # 3. re-acquire
+        if self.successor != succ:                   #    re-check
+            self.log("stabilize: successor moved %s -> %s mid-call, "
+                     "discarding answer", succ.id, self.successor.id)
+            return
+        if x is not None and in_open(x.id, self.id, succ.id):
+            self.set_successor(x)                    # 4. write
+            succ = x
+
+    call(succ, "notify", list(self.ref))             # remote, so outside
+```
+
+### Why the re-check is not optional
+
+Without it the method is still a check-then-act bug, just a slower one. `x` is
+our successor's answer *as of when we asked*. If our own successor changed
+while we were on the network — a new node joined between us, say — then `x`
+describes a ring that no longer exists, and `in_open(x.id, self.id, succ.id)`
+is being evaluated against a `succ` we no longer point at. Writing that would
+move our successor based on a stale premise.
+
+So: **releasing the lock creates the staleness; the re-check is what makes
+releasing it safe.** They are one technique, not two.
+
+### Which state needs a re-check, and which does not
+
+| Operation | Pattern used | Why |
+| --- | --- | --- |
+| `stabilize_once` | copy, call, re-acquire, **re-check**, write | writes `successor`, which is correctness-critical |
+| `fix_fingers_once` | copy, call, re-acquire, write — **no re-check** | a finger overwritten by a concurrent pass costs hops, never correctness |
+| `find_successor` | copy, release, call — **no re-check** | read-only; there is nothing to write, and a slightly old answer is ordinary staleness |
+| `notify` | one locked read-check-write, **no release** | contains no remote call, so the whole sequence can be atomic |
+
+Being able to say *why each one differs* is the point. "Lock everything the
+same way" is what produced Stage 4.
+
+### Back to a plain `Lock`
+
+With the scope corrected, no locked method calls another locked method, so
+reentrancy is unnecessary. Reverting from `RLock` to `Lock` is not cosmetic: a
+plain `Lock` **deadlocks loudly** if someone later reintroduces nesting, where
+an `RLock` would quietly allow it and leave a much subtler bug. Needing an
+`RLock` was a symptom of bad lock scope, not a requirement.
+
+### Verification: same scenarios, same tools
+
+**The Stage 4 deadlock scenario** — start node 24, wait 4 seconds (so its
+first `stabilize` pass has run), then join:
+
+```
+23:50:06.928 [node 23][MainThread] joining via node 24 at 127.0.0.1:5001
+23:50:06.941 [node 23][MainThread] successor 23 -> 24
+23:50:07.463 [node 24][rpc-9]      predecessor 24 -> 23
+23:50:08.012 [node 24][stabilize]  successor 24 -> 23
+RING: OK    walk: 23 -> 24 -> 23    visited 2 of 2
+```
+
+Previously this hung forever at `node.py:288 in join`. And the thread dump is
+now all idle threads:
+
+```
+node.py:379 in _loop        <- stop_event.wait(), idle    (stabilize)
+node.py:379 in _loop        <- idle                       (fix_fingers)
+selectors.py:315 in _select <- idle                       (rpc-accept)
+node.py:485 in main         <- time.sleep, idle           (MainThread)
+```
+
+Nothing in `readinto`, nothing parked on a lock. Compare BUG-5's dump: one
+thread holding the lock inside `recv()`, four queued behind it.
+
+**The Stage 3 race scenario** — five nodes, `--race-window 0.3`, checked by
+the same script against the `v1-no-locks` tag and against the fix:
+
+```
+BEFORE  14 transitions | 1 forbidden | 5 extra writes from a stale None  -> RACE PRESENT
+AFTER   3 trials, 0 forbidden | 0 extra writes from a stale None         -> CLEAN
+```
+
+The "before" run used `git worktree add <tmp> v1-no-locks`, so the old code
+ran from a throwaway checkout and the working tree was never touched. Same
+scenario, same race window, same checker — only the locking differs.
+
+### Note on the race window
+
+`--race-window 0.3` still sleeps, and it is now *inside* the lock in
+`stabilize`'s write step. That is deliberate: it is **local** work, so holding
+the lock across it is merely slow, never deadlock-prone. Under the same timing
+pressure that previously produced four interleaved threads, they now **queue**,
+each seeing the previous one's write. Identical pressure, opposite outcome —
+which is a much better demonstration than "I added a lock, trust me".
+
+### The sentence this stage is for
+
+> The lock protects four fields: `successor`, `predecessor`, `finger` and
+> `successor_list`. It is only ever held over local work. Anything that needs
+> the network copies what it needs, releases the lock, makes the call, then
+> re-acquires and re-checks that what it decided on is still true before
+> writing. That is the whole discipline, and it is what removed both the race
+> and the deadlock.

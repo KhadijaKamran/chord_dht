@@ -1,10 +1,10 @@
 """
 node.py -- a single Chord DHT node.
 
-Stage 4: one lock per node, applied the obvious way -- every method that
-touches state wraps its body in `with self.lock:`, including stabilize, where
-the lock ends up held across two remote calls.  This version DEADLOCKS on
-purpose.  Stage 5 fixes it.
+Stage 5: one lock per node, held only over local work.  Every operation that
+needs a remote call does: copy state under the lock, release, call, re-acquire,
+re-check that nothing moved, then write.  No lock is ever held across a remote
+call, which is what removes both the Stage 3 races and the Stage 4 deadlocks.
 
     python node.py --port 5001                          # start a new ring
     python node.py --port 5004 --join 127.0.0.1:5001    # join that ring
@@ -141,15 +141,17 @@ class ChordNode:
         self.finger = [self.ref] * M        # finger[i] covers id + 2**i
         self.successor_list = [self.ref]    # up to SUCCESSOR_LIST_LEN entries
 
-        # One lock for all four mutable fields above.  STAGE 4 applies it the
-        # obvious way -- wrap every method that touches state -- which is
-        # exactly the mistake we want to see fail.
+        # One lock for all four mutable fields above.  It is only ever held
+        # over local work: copy under the lock, release, make the remote call,
+        # re-acquire, re-check, write.
         #
-        # RLock, not Lock: fix_fingers_once holds this and then calls
-        # find_successor, which wants it again on the SAME thread.  A plain
-        # Lock self-deadlocks there (BUG-4).  RLock allows the re-entry --
-        # and fixes nothing else, as BUG-5 shows.
-        self.lock = threading.RLock()
+        # A plain Lock, not RLock, and that is deliberate.  Stage 4 needed
+        # RLock because locked methods called other locked methods (BUG-4).
+        # With the scope fixed, no method holds this while calling another
+        # that wants it, so reentrancy is not needed -- and a plain Lock will
+        # deadlock loudly if anyone reintroduces nesting, where an RLock
+        # would quietly hide it.
+        self.lock = threading.Lock()
 
         # ---- background thread bookkeeping ---------------------------
         self.stop_event = threading.Event()  # set once, to stop every loop
@@ -238,24 +240,28 @@ class ChordNode:
         return self.ref                     # we know nobody better than us
 
     def find_successor(self, key):
-        """The node responsible for key: the first node at or after key."""
+        """The node responsible for key: the first node at or after key.
+
+        Read-only, so it needs the copy/release half of the pattern but no
+        re-check: there is nothing to write, and an answer computed from a
+        slightly old snapshot is ordinary staleness, which stabilize fixes.
+        """
         if key == self.id:
             return self.ref                 # we own our own id
 
-        # STAGE 4 BUG: the lock is held across a remote call.
+        # Copy the two things we need, consistently, under the lock.
         with self.lock:
             succ = self.successor
             # Is key in the arc we are directly responsible for handing off?
             if in_half_open(key, self.id, succ.id):
-                return succ
-
+                return succ                 # answered locally, no remote call
             nxt = self.closest_preceding_finger(key)
-            if nxt.id == self.id:
-                return succ                 # no better hop; stop here
-            # Recursive forwarding: we ask nxt and pass its answer back.  Our
-            # request thread stays blocked while nxt works -- and we are still
-            # holding this node's lock the whole time.
-            return as_ref(call(nxt, "find_successor", key))
+
+        if nxt.id == self.id:
+            return succ                     # no better hop; stop here
+        # Lock released.  Recursive forwarding happens with nothing held, so a
+        # slow or stuck peer costs us one thread, not the whole node.
+        return as_ref(call(nxt, "find_successor", key))
 
     # ---- RPC methods: ring membership ---------------------------------
 
@@ -306,24 +312,41 @@ class ChordNode:
     def stabilize_once(self):
         """Verify our successor, and make sure it points back at us.
 
-        STAGE 4 BUG: the entire body runs under the lock, including two
-        remote calls.  This looks like the careful thing to do -- the whole
-        read-check-write really is one atomic unit now -- and it is how the
-        node deadlocks.
+        The pattern, in four steps:
+          1. copy what we need, under the lock
+          2. release, then make the remote call holding nothing
+          3. re-acquire and re-check that the world has not moved
+          4. only then write
         """
+        # 1. copy
         with self.lock:
-            succ = self.successor                               # READ
-            time.sleep(self.race_window)                        # widen overlap
-            x = as_ref(call(succ, "get_predecessor"))           # REMOTE
+            succ = self.successor
 
-            # If somebody sits between us and our successor, they joined
-            # after we set our pointer and we have been skipping over them.
+        # 2. remote call with NO lock held
+        x = as_ref(call(succ, "get_predecessor"))
+
+        # 3. re-acquire and re-check
+        with self.lock:
+            if self.successor != succ:
+                # Our successor changed while we were on the network, so `x`
+                # describes a ring that no longer exists.  Acting on it would
+                # be a check-then-act bug: the decision was made against state
+                # that is now stale.  Drop it; the next pass will redo it.
+                self.log("stabilize: successor moved %s -> %s mid-call, "
+                         "discarding answer", succ.id, self.successor.id)
+                return
+
+            # 4. write.  The race_window sleep stays here deliberately: it is
+            # local work, so holding the lock across it is merely slow, never
+            # deadlock-prone -- and it proves the fix, because concurrent
+            # threads now queue instead of interleaving.
             if x is not None and in_open(x.id, self.id, succ.id):
+                time.sleep(self.race_window)
                 self.set_successor(x)
                 succ = x
 
-            # Either way, tell our successor we exist.
-            call(succ, "notify", list(self.ref))                # REMOTE
+        # Remote again, so again outside the lock.
+        call(succ, "notify", list(self.ref))
 
     def fix_fingers_once(self):
         """Refresh one finger entry per pass, round robin.
@@ -331,15 +354,20 @@ class ChordNode:
         Fingers are only an optimisation, so repairing them slowly is fine:
         a stale finger costs hops, never correctness.
 
-        STAGE 4 BUG: holds the lock, then calls find_successor, which wants
-        the same lock.  threading.Lock is not reentrant, so this thread waits
-        for a lock it is holding itself.
+        Same shape as stabilize, minus the re-check: overwriting a finger that
+        another pass just wrote costs hops at worst, so there is nothing to
+        guard against.  Deciding *which* state needs a re-check is the point
+        -- successors do, fingers do not.
         """
         with self.lock:
             self._next_finger = (self._next_finger + 1) % M
             i = self._next_finger
-            start = (self.id + 2 ** i) % RING
-            self.finger[i] = self.find_successor(start)
+
+        start = (self.id + 2 ** i) % RING
+        owner = self.find_successor(start)      # may call out; no lock held
+
+        with self.lock:
+            self.finger[i] = owner
 
     def _loop(self, name, once, interval):
         """Call `once` every `interval` seconds until stop_event is set.

@@ -127,9 +127,32 @@ Template for each entry:
      the decision was based on. That is why the log shows `23 -> 24`: the
      decision was made against `None`, but by logging time the field said 23.
 
-- **Fix:** deferred to Stage 5 — hold one lock across the whole read-check-
-  write, and pass the value the decision was based on into the setter instead
-  of re-reading it.
+- **Fix (done in Stage 5):** one lock held across the whole read-check-write
+  in `notify`. No remote call happens inside it, so this is a safe use of the
+  lock.
+- **Verified:** the identical five-node scenario with `--race-window 0.3`, run
+  against the `v1-no-locks` tag (in a throwaway `git worktree`, so the working
+  tree was untouched) and against the fixed code, checked by the same script.
+
+  ```
+  BEFORE  14 transitions | 1 forbidden | 5 extra writes from a stale None
+          FORBIDDEN  node 24 rpc-12  6 -> 5   in_open(5, 6, 24) is False
+          STALE-NONE node 24  3 threads each wrote from '-'
+          STALE-NONE node  6  2 threads each wrote from '-'
+          STALE-NONE node 14  3 threads each wrote from '-'
+          VERDICT: RACE PRESENT
+
+  AFTER   3 trials, 10-11 transitions each
+          0 forbidden | 0 extra writes from a stale None
+          VERDICT: CLEAN
+  ```
+
+  Two signatures were checked, because the first version of the check missed
+  the race entirely and reported the broken code as clean:
+  1. **FORBIDDEN** — a logged change `notify`'s guard would have rejected.
+  2. **STALE-NONE** — more than one change claiming it came from `-` (None).
+     Nothing resets predecessor to None before Stage 6, so a second such
+     write means another thread still saw None after the first had written.
 
 - **Honest note on severity:** the ring still converged to `RING: OK` within
   about 10 seconds in every trial, race window open or not. `stabilize` keeps
@@ -179,6 +202,9 @@ Template for each entry:
   never-released lock, and every request thread after it.
 - **Fix:** `threading.RLock()` — a reentrant lock, which records its owning
   thread and a recursion count, so the same thread may re-acquire it.
+- **Superseded in Stage 5:** reverted to a plain `Lock`. `fix_fingers_once`
+  no longer holds the lock while calling `find_successor` — it releases first
+  — so there is nothing to re-enter. The reentrancy was treating the symptom.
 - **Lesson:** the moment a locked method calls another locked method of the
   same object, a plain `Lock` self-deadlocks. Either use `RLock`, or keep
   locking out of the public methods and put it in one place at the top.
@@ -286,9 +312,38 @@ Template for each entry:
   before the server starts and before anything can block.
 - **Lesson:** arm your diagnostics before any code that can block. A debug
   hook placed after the risky operation only works when nothing goes wrong.
-- **Fix:** Stage 5 — never hold the lock across a remote call. Copy what we
-  need under the lock, release it, make the call, re-acquire, re-check that
-  nothing changed, then write.
+- **Fix (done in Stage 5):** never hold the lock across a remote call. Copy
+  what we need under the lock, release it, make the call, re-acquire, re-check
+  that nothing changed, then write. Three lock blocks contained a `call()`
+  (`stabilize_once`, `find_successor`, `fix_fingers_once`); fixing those three
+  removed all five possible deadlock cycles at once.
+- **Verified:** the scenario that previously hung the join forever — start
+  node 24, wait 4 seconds, then join — now completes:
+
+  ```
+  23:50:06.928 [node 23][MainThread] joining via node 24 at 127.0.0.1:5001
+  23:50:06.941 [node 23][MainThread] successor 23 -> 24
+  23:50:07.463 [node 24][rpc-9]      predecessor 24 -> 23
+  23:50:08.012 [node 24][stabilize]  successor 24 -> 23
+  RING: OK   walk: 23 -> 24 -> 23   visited 2 of 2
+  ```
+
+  And the thread dump now shows every thread idle rather than blocked:
+
+  ```
+  Thread 0x000052b4:  node.py:379 in _loop     <- stop_event.wait(), idle
+  Thread 0x00004d2c:  node.py:379 in _loop     <- idle
+  Thread 0x00002ae8:  selectors.py:315 _select <- rpc-accept, idle
+  Thread 0x000052f8:  node.py:485 in main      <- time.sleep, idle
+  ```
+
+  No thread in `readinto`, none parked on `with self.lock:`. Compare with
+  BUG-5's dump, where one thread held the lock inside `recv()` and four were
+  queued behind it.
+- **Also in Stage 5:** `RLock` reverted to a plain `Lock`. Reentrancy was only
+  needed because locked methods called other locked methods; with the scope
+  fixed, nothing nests. A plain `Lock` now deadlocks loudly if anyone
+  reintroduces nesting, where an `RLock` would hide it.
 - **Lesson:** **`RLock` fixes same-thread re-entry; it does nothing here,
   because the thread that needs the lock is a different thread.** The real
   rule is about scope, not lock type: a lock may be held across work you
