@@ -380,7 +380,8 @@ class RPCServer(socketserver.ThreadingMixIn, SimpleXMLRPCServer):
     allow_reuse_address = True  # restart on the same port without waiting
     _counter = itertools.count(1)
 
-    def process_request_thread(self, request, client_address):
+    # Runs on a NEW thread for each INCOMING request.
+    def process_request_thread(self, request, client_address): 
         # Name request threads rpc-1, rpc-2, ... so the logs stay readable.
         threading.current_thread().name = "rpc-%d" % next(self._counter)
         super().process_request_thread(request, client_address)
@@ -410,6 +411,18 @@ def main():
                         format="%(asctime)s.%(msecs)03d %(message)s",
                         datefmt="%H:%M:%S")
 
+    # Python's built-in thread dump.  dump_traceback_later is the portable way
+    # to trigger one: signal-based dumps do not work on Windows.  repeat=True
+    # fires it over and over, so a thread can be seen stuck at the *same* line
+    # minutes later -- which is how you tell a deadlock from something slow.
+    #
+    # Registered here, before anything can block: it was originally after
+    # join(), which meant it could not diagnose a join that hung -- exactly
+    # the case we needed it for.
+    if args.dump_after:
+        faulthandler.dump_traceback_later(args.dump_after, repeat=True,
+                                          file=sys.stderr)
+
     address = "127.0.0.1:%d" % args.port
     node = ChordNode(address, node_id=args.node_id,
                      race_window=args.race_window)
@@ -432,15 +445,6 @@ def main():
         node.join(args.join)
     else:
         node.create()
-
-    # Python's built-in thread dump.  dump_traceback_later is the portable
-    # way to trigger one: signal-based dumps do not work on Windows.  With
-    # repeat=True it fires over and over, so a stuck thread can be seen to be
-    # stuck at the *same* line minutes later -- which is how you tell a
-    # deadlock from something merely slow.
-    if args.dump_after:
-        faulthandler.dump_traceback_later(args.dump_after, repeat=True,
-                                          file=sys.stderr)
 
     node.start_background()
 

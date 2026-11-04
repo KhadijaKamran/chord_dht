@@ -644,3 +644,54 @@ And one deliberate exception: `ping` takes **no** lock. It only reads the
 immutable `id`, and a liveness check that can queue behind other work is
 useless as a liveness check. In Stage 6 that becomes load-bearing: `ping` has
 to answer even when a node is busy, or we would declare healthy nodes dead.
+
+Stage 4 gave that choice an unplanned proof. When a node deadlocked and
+another tried to join it, the joiner's log read:
+
+```
+[node 23][MainThread] listening on 127.0.0.1:5004
+[node 23][MainThread] joining via node 24 at 127.0.0.1:5001     <- then nothing
+```
+
+`join` does `ping` first and `find_successor` second. The `joining via node
+24` line *exists*, so `ping` answered — from a process whose every other
+method was blocked. Then `find_successor` hung forever on the lock. **The one
+lock-free method was the only one still working.**
+
+### Why the ring could form at all: an accidental grace period
+
+Those two facts looked contradictory at first — node 24 deadlocks ~1.5s after
+start, yet node 23 joined fine. The timestamps resolve it:
+
+```
+56.354  node 24's loops created; _loop does wait(1.0) BEFORE its first pass,
+        so the first stabilize is not due until 57.35
+57.19   node 23's join: ping + find_successor -- lock still free, both OK
+57.20   node 23's join: notify -> rpc-3 takes the lock, sleeps 0.5s
+57.35   node 24's stabilize wakes, blocks behind rpc-3
+57.705  rpc-3 releases; stabilize takes the lock, sleeps 0.5s
+58.2    stabilize calls its OWN port -> deadlock
+```
+
+The join squeezed into the ~1 second before the first `stabilize` tick. Verified
+by starting node 24, waiting 4 seconds, then starting node 23: the join hangs
+permanently, with `MainThread` stuck at `node.py:288 in join`.
+
+> Two lessons worth stating separately. **One:** when a system "works", check
+> whether it works by design or by timing. This one worked because of where
+> `wait()` sits in a loop — nobody designed that. **Two:** a bug whose
+> appearance depends on arrival order will look intermittent in production and
+> be dismissed as a fluke.
+
+### A tooling mistake worth remembering (BUG-6)
+
+The late-join experiment produced **no thread dump**, because
+`faulthandler.dump_traceback_later(...)` was registered *after* `node.join()`
+in `main`. The join hung, so control never reached the registration. The
+diagnostic could not diagnose the one failure it was added for.
+
+Fixed by arming it immediately after `logging.basicConfig`, before anything
+can block.
+
+> Arm your diagnostics before any code that can block. A debug hook placed
+> after the risky operation only works when nothing goes wrong.

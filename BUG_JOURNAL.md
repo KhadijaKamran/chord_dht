@@ -226,6 +226,66 @@ Template for each entry:
   single-node self-deadlock fires first and is deterministic. That makes the
   bug worse than the textbook version: you do not need two nodes to
   reproduce it, and with this code a ring can never even form.
+
+- **Follow-up: why did the first join ever succeed?** In the original run the
+  logs looked contradictory — node 24 deadlocked ~1.5s after start, yet node
+  23 joined successfully. Reconstructing from timestamps:
+
+  ```
+  56.354  node 24 background threads created; _loop waits 1.0s FIRST,
+          so the first stabilize pass is not due until 57.35
+  57.19   node 23's join: ping + find_successor on node 24 -- lock free, OK
+  57.20   node 23's join: notify -> rpc-3 takes the lock, sleeps 0.5s
+  57.35   node 24's stabilize wakes, blocks on the lock behind rpc-3
+  57.705  rpc-3 writes predecessor -> 23 and releases
+  57.705  stabilize acquires the lock, sleeps 0.5s
+  58.2    stabilize calls get_predecessor on its OWN port -> deadlock
+  ```
+
+  So the join only worked because it landed inside the ~1 second grace period
+  before node 24's first `stabilize` tick. `_loop` calls
+  `stop_event.wait(interval)` *before* the first pass, and that accidental
+  delay is the only reason a ring can form here at all.
+
+- **Confirmed by experiment:** started node 24, waited 4 seconds, then started
+  node 23. Node 23's log stops mid-join and never recovers:
+
+  ```
+  23:24:37.929 [node 23][MainThread] listening on 127.0.0.1:5004
+  23:24:37.982 [node 23][MainThread] joining via node 24 at 127.0.0.1:5001
+  ```
+
+  Its thread dump shows `MainThread` blocked inside the join itself:
+
+  ```
+  Thread 0x00004b88 (most recent call first):
+    socket.py:704  in readinto
+    xmlrpc/client.py:1122 in __call__
+    node.py:88  in call
+    node.py:288 in join          <- call(boot, "find_successor", self.id)
+    node.py:445 in main
+  ```
+
+  Note what *did* get through: line 284's `ping` succeeded — that is why the
+  `joining via node 24` line exists at all. **`ping` is the one method that
+  takes no lock, and it is the only one still answering.** That is direct
+  evidence for keeping liveness checks lock-free, which Stage 6 depends on.
+
+## BUG-6 — the thread dump was registered too late to see the bug (Stage 4)
+
+- **Symptom:** running the late-join experiment with `--dump-after 5`
+  produced **no dump at all**, even though the process was clearly wedged for
+  14 seconds.
+- **How we noticed:** expected a dump showing where the join hung; the stderr
+  file was empty.
+- **Root cause:** `faulthandler.dump_traceback_later(...)` was called *after*
+  `node.join(...)` in `main`. When the join hung, control never reached the
+  registration, so no timer was ever armed. The diagnostic could not
+  diagnose the one failure we needed it for.
+- **Fix:** moved the registration to immediately after `logging.basicConfig`,
+  before the server starts and before anything can block.
+- **Lesson:** arm your diagnostics before any code that can block. A debug
+  hook placed after the risky operation only works when nothing goes wrong.
 - **Fix:** Stage 5 — never hold the lock across a remote call. Copy what we
   need under the lock, release it, make the call, re-acquire, re-check that
   nothing changed, then write.
