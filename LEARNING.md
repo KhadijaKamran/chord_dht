@@ -251,6 +251,67 @@ A remote exception arriving as a local exception is RPC disguising distance
 again: the traceback points at our `call()` line, which is where the error
 *surfaced*, not where it *happened*.
 
+### Recursive vs iterative lookup, and why it decides our failure behaviour
+
+`find_successor` forwards **recursively**: node A asks node B, B asks C, C
+answers, and the answer travels back down the same chain. The alternative is
+**iterative**: a node that doesn't know the answer replies immediately with
+"I don't know, ask node C", and the *client* makes the next hop itself.
+
+| | Recursive (what we built) | Iterative |
+| --- | --- | --- |
+| Who makes each hop | the previous node | the client |
+| Client complexity | trivial — one call, one answer | must loop until it gets a final answer |
+| Threads blocked during a 4-hop lookup | **4**, one per process in the chain, all idle | 0 — each node answers and is free again |
+| One slow or hung node on the path | **hangs everyone behind it**, including the client | affects only that one hop |
+| Can a node block on another node? | yes — this is what allows deadlock | no |
+
+The key fact about the recursive version: while node A waits for node B, A's
+request thread is parked inside a `recv()` syscall. It uses **no CPU** — the
+OS takes it off the runnable list entirely — but it is still a live thread,
+and it still holds whatever that thread was holding. A 4-hop lookup means four
+blocked threads across four processes, each waiting on the next.
+
+So a lookup is only as responsive as the slowest node on its path, and the
+blocking chain reaches all the way back to the client's terminal: if the last
+node never replies, the client just sits there with no output.
+
+We chose recursive because the client stays simple — and that choice is
+precisely what makes the Stage 4 deadlock possible.
+
+### Why a deadlock becomes possible once we add a lock
+
+Nothing deadlocks yet, because there is no lock. The ingredients are already
+in place though, and it is worth seeing the shape before we build it:
+
+1. **`ThreadingMixIn` means a node has several threads touching one pile of
+   state** — request threads, plus the background loops coming in Stage 3.
+2. **Shared mutable state needs a lock**, or a read-then-write sequence can be
+   interleaved by another thread.
+3. **A node both answers calls and makes calls.** Two nodes calling each other
+   at the same instant is the normal case, not an edge case.
+4. **A remote call can block indefinitely** (no timeout) and does not release
+   anything the calling thread holds.
+
+Put a single lock per node around "all node state", and then write
+`stabilize` the obvious way — take the lock, do the work including the remote
+call, release — and you get:
+
+```
+node A: stabilize holds A's lock, calls B.get_predecessor()  -> waits on B
+node B: stabilize holds B's lock, calls A.get_predecessor()  -> waits on A
+```
+
+A's request thread for B's call cannot run, because A's lock is held by A's own
+stabilize. Same on B. Neither lock is ever released, neither call ever returns,
+both nodes freeze. A cycle of two threads each holding what the other needs —
+the textbook definition of deadlock, except the waiting happens across a
+network, which is why it is easy to write by accident.
+
+The fix is not a cleverer lock. It is **never hold a lock across a remote
+call**: copy what you need under the lock, release it, make the call, then
+re-acquire and re-check. That is Stage 5.
+
 ### Python syntax worth being able to explain
 
 - **`*args` in a `def` collects**; **`*args` in a call spreads.** Same symbol,
