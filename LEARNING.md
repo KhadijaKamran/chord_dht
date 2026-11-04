@@ -408,3 +408,142 @@ re-acquire and re-check. That is Stage 5.
   break local callers — `find_successor` is called both remotely *and* by our
   own code, which wants a real `NodeRef`. The wrapper is the only code that
   knows the call came from the wire.
+
+## Stage 3 — Background threads, no locks, and the GIL  `[v1-no-locks]`
+
+**Built:** `stabilize_once`, `fix_fingers_once`, a generic `_loop` driven by a
+`threading.Event`, `start_background`, `stop`, and a `--race-window`
+diagnostic flag.
+
+**Result:** the ring now converges on its own — five nodes joining at once go
+from `RING: BROKEN` to `RING: OK` in about 10 seconds. And one real race
+observed and recorded as BUG-3.
+
+### How stabilize converges a ring with no global view
+
+Every node, once a second, asks one question: *"successor, who is your
+predecessor?"*
+
+```python
+succ = self.successor
+x = as_ref(call(succ, "get_predecessor"))
+if x is not None and in_open(x.id, self.id, succ.id):
+    self.set_successor(x)       # x joined between us; we were skipping it
+    succ = x
+call(succ, "notify", list(self.ref))
+```
+
+If the answer is a node sitting *between* us and our successor, that node
+joined after we set our pointer and we have been stepping over it — so it
+becomes our successor. Then we `notify` our successor unconditionally, which
+is the only way any node ever learns it has a predecessor.
+
+Observed on node 24, walking its pointer inward one hop per second until it
+found its true successor:
+
+```
+19:07:56.906 [node 24][stabilize] successor 24 -> 23
+19:07:57.926 [node 24][stabilize] successor 23 -> 14
+19:07:59.985 [node 24][stabilize] successor 14 -> 6
+19:08:01.044 [node 24][stabilize] successor 6  -> 5
+```
+
+Nobody told node 24 the ring membership. It discovered it one question at a
+time. That is the whole idea.
+
+`fix_fingers_once` repairs **one** finger per pass, round robin, by calling
+`find_successor` on that finger's start. Slow on purpose: a stale finger costs
+hops, never correctness (see "Successors are correctness, fingers are
+performance"), so it does not deserve urgency.
+
+### Stopping threads properly: `Event.wait` instead of `sleep`
+
+```python
+while not self.stop_event.wait(interval):
+    once()
+```
+
+`Event.wait(interval)` sleeps *and* watches for the stop signal in one call,
+returning `True` only if the event was set. So `stop()` takes effect
+immediately rather than after the current sleep finishes. With
+`while not stopped: do(); time.sleep(1)` a shutdown would be stuck waiting out
+up to a full second per thread — and that pattern is how shutdown hangs get
+written.
+
+The loop also catches and logs exceptions. Without that, one transient network
+error kills the thread silently and the node keeps serving requests while
+never repairing itself again: healthy from the outside, quietly rotting.
+
+### Which state two kinds of thread touch
+
+```
+python node.py --port 5001            one OS process
+├── MainThread     args, server, join, then idles
+├── rpc-accept     serve_forever(): accepts and spawns
+├── rpc-N          one per request, unbounded, daemon
+├── stabilize      every 1s                                 <- NEW
+└── fix_fingers    every 1s                                 <- NEW
+```
+
+| State | Written by | Read by |
+| --- | --- | --- |
+| `successor` | `stabilize`, and `MainThread` once at join | `rpc-N` (`find_successor`, `get_successor`, `get_state`), `stabilize`, `fix_fingers` |
+| `predecessor` | **many `rpc-N` threads** (`notify`) | `rpc-N` (`get_predecessor`, `get_state`) |
+| `finger[i]` | `fix_fingers` | `rpc-N` (`closest_preceding_finger`, `get_state`) |
+| `successor_list` | nothing yet (Stage 6) | `rpc-N` (`get_state`) |
+
+Reading that table tells you where to hunt. `successor` and `finger` each have
+a *single* writer; `predecessor` has **many** writers, because every joining
+node notifies the same bootstrap node at once. That is exactly where the race
+turned up (BUG-3) — so the table is not documentation written afterwards, it
+is the thing that predicted the bug.
+
+### The GIL, plainly
+
+**What it is.** CPython has one global lock, the Global Interpreter Lock. A
+thread must hold it to execute Python bytecode, so **only one thread runs
+Python code at a time**, no matter how many cores the machine has.
+
+**Why it does not make `read -> check -> write` safe.** The GIL is released
+and re-acquired between bytecodes — every few instructions, and immediately
+whenever a thread blocks on I/O. So the interpreter can switch threads
+*between* any two of your statements. The GIL guarantees that each individual
+bytecode completes; it guarantees nothing about a sequence of them staying
+together.
+
+```python
+pred = self.predecessor      # one bytecode-ish: safe on its own
+if ... in_open(...)          # the interpreter can switch threads here
+    self.predecessor = ref   # ...and here
+```
+
+Concretely: `next(itertools.count())` **is** atomic, because it is one C-level
+call that never releases the GIL mid-way. Hand-writing the same thing as
+`self._count += 1` is **not** atomic — that line is seven bytecodes
+(`LOAD_ATTR`, `INPLACE_ADD`, `STORE_ATTR`, ...), so two threads can both load
+5 and both store 6, losing an increment. Identical intent, opposite safety,
+and **you cannot tell which you have by reading the source.** That is why the
+answer is "hold a lock", not "reason carefully about atomicity".
+
+> The GIL makes individual bytecodes atomic. It does not make your *sequences*
+> atomic. It prevents memory corruption, not logic corruption.
+
+**Why threads are still the right choice here.** A thread blocked on a socket
+is not holding the GIL — it releases it before the syscall and the OS takes
+the thread off the CPU entirely. Our threads spend nearly all of their life
+waiting on network I/O, not computing, so the GIL is almost never contended.
+The GIL only hurts **CPU-bound** multithreading, where you would need
+`multiprocessing` or a native extension instead. For a network-bound service
+like this, threads work fine — the GIL costs us nothing and the one thing it
+*cannot* do for us is make our read-check-write sequences safe.
+
+### A benign thing worth not mis-diagnosing
+
+```
+[node 24][rpc-7] predecessor - -> 24
+```
+
+Node 24 set its predecessor to itself. Not a bug: while it was alone, its
+successor was itself, so `stabilize` sent `notify` to *itself* over a real
+XML-RPC call to its own port — and for a one-node ring, predecessor == self is
+correct. Worth recognising so it does not get written up as a defect.

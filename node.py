@@ -1,11 +1,13 @@
 """
 node.py -- a single Chord DHT node.
 
-Stage 2: each node is its own process with an XML-RPC server, and nodes can
-join a ring.  No background repair threads yet (Stage 3) and no locks.
+Stage 3: each node is its own process with an XML-RPC server, nodes can join
+a ring, and background threads repair the ring on a timer.  Still NO LOCKS,
+deliberately -- this version is where we go looking for a real race.
 
     python node.py --port 5001                          # start a new ring
-    python node.py --port 5002 --join 127.0.0.1:5001    # join that ring
+    python node.py --port 5004 --join 127.0.0.1:5001    # join that ring
+    python node.py --port 5004 --join ... --race-window 0.3   # widen races
 """
 
 import argparse
@@ -124,7 +126,7 @@ def rpc_method(fn):
 
 
 class ChordNode:
-    def __init__(self, address, node_id=None):
+    def __init__(self, address, node_id=None, race_window=0.0):
         self.address = address
         # node_id is an override for tests and demos, so we can build a ring
         # with chosen IDs.  Real nodes hash their own address.
@@ -132,10 +134,19 @@ class ChordNode:
         self.ref = NodeRef(self.id, self.address)
 
         # ---- all of the node's ring state ----------------------------
-        self.successor = self.ref           # alone in the ring: our own
+        self.successor = self.ref           # alone in the ring: own successor
         self.predecessor = None             # unknown until someone notifies us
         self.finger = [self.ref] * M        # finger[i] covers id + 2**i
         self.successor_list = [self.ref]    # up to SUCCESSOR_LIST_LEN entries
+
+        # ---- background thread bookkeeping ---------------------------
+        self.stop_event = threading.Event()  # set once, to stop every loop
+        self._next_finger = -1               # fix_fingers works round robin
+
+        # A diagnostic, not part of the algorithm: an artificial pause between
+        # a check and the write that depends on it.  0.0 in normal runs; set
+        # from --race-window to widen a race until it is easy to observe.
+        self.race_window = race_window
 
     # ---- logging ------------------------------------------------------
     #
@@ -220,13 +231,16 @@ class ChordNode:
 
     # ---- RPC methods: ring membership ---------------------------------
 
-    def notify(self, value):
+    def notify(self, value): # value says it wants to be our predecessor
         """Someone claims to be our predecessor.  Believe them if they are
         closer to us than whoever we currently think it is."""
         ref = as_ref(value)
-        pred = self.predecessor
-        if pred is None or in_open(ref.id, pred.id, self.id):
-            self.set_predecessor(ref)
+        pred = self.predecessor                                 # READ
+        if pred is None or in_open(ref.id, pred.id, self.id):   # CHECK
+            # Several request threads can be inside these three lines at once,
+            # all having read the same `pred`.  Nothing stops them.
+            time.sleep(self.race_window)
+            self.set_predecessor(ref)                           # WRITE
 
     # ---- joining ------------------------------------------------------
 
@@ -250,8 +264,68 @@ class ChordNode:
         # Tell our successor we exist, so it can point back at us.  Without
         # this nobody in the ring would know about us at all.
         call(succ, "notify", list(self.ref))
-        # NOTE: our successor's *old* predecessor still points past us.  Until
-        # Stage 3's stabilize loop exists, the ring stays wrong.
+        # NOTE: our successor's *old* predecessor still points past us.  The
+        # stabilize loop below is what eventually fixes that.
+
+    # ---- background repair --------------------------------------------
+    #
+    # Join only produces a partial ring.  These two loops converge it, with
+    # no node ever having a global view.  They run on their own threads, so
+    # from here on the node's state is being rewritten while requests arrive.
+
+    def stabilize_once(self):
+        """Verify our successor, and make sure it points back at us."""
+        succ = self.successor                                   # READ
+        x = as_ref(call(succ, "get_predecessor"))               # remote call
+
+        # If somebody sits between us and our successor, they joined after we
+        # set our pointer and we have been skipping over them.
+        if x is not None and in_open(x.id, self.id, succ.id):   # CHECK
+            time.sleep(self.race_window)
+            self.set_successor(x)                               # WRITE
+            succ = x
+
+        # Either way, tell our successor we exist, so it can point back.
+        call(succ, "notify", list(self.ref))
+
+    def fix_fingers_once(self):
+        """Refresh one finger entry per pass, round robin.
+
+        Fingers are only an optimisation, so repairing them slowly is fine:
+        a stale finger costs hops, never correctness.
+        """
+        self._next_finger = (self._next_finger + 1) % M
+        i = self._next_finger
+        start = (self.id + 2 ** i) % RING
+        self.finger[i] = self.find_successor(start)
+
+    def _loop(self, name, once, interval):
+        """Call `once` every `interval` seconds until stop_event is set.
+
+        Event.wait(interval) both sleeps and watches for the stop signal, and
+        returns True only if the event was set -- so shutdown is immediate
+        instead of waiting out the current sleep.
+        """
+        while not self.stop_event.wait(interval):
+            try:
+                once()
+            except Exception as exc:
+                # Without this, one transient network error would kill the
+                # thread silently and the node would stop repairing itself
+                # while still looking healthy.  Stage 6 handles failures
+                # properly; for now we log and keep looping.
+                self.log("%s failed: %s: %s", name, type(exc).__name__, exc)
+
+    def start_background(self, interval=1.0):
+        """Start the repair loops.  stop() ends them."""
+        for name, once in (("stabilize", self.stabilize_once),
+                           ("fix_fingers", self.fix_fingers_once)):
+            threading.Thread(target=self._loop, args=(name, once, interval),
+                             name=name, daemon=True).start()
+        self.log("background threads started, every %.1fs", interval)
+
+    def stop(self):
+        self.stop_event.set()
 
 
 # ---------------------------------------------------------- the RPC server
@@ -280,6 +354,10 @@ def main():
                         help="address of a node already in the ring")
     parser.add_argument("--id", type=int, dest="node_id",
                         help="override the hashed id (demos and tests)")
+    parser.add_argument("--race-window", type=float, default=0.0,
+                        metavar="SECONDS", dest="race_window",
+                        help="diagnostic: pause between a check and its write "
+                             "to widen a race (e.g. 0.3)")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, stream=sys.stdout,
@@ -287,7 +365,8 @@ def main():
                         datefmt="%H:%M:%S")
 
     address = "127.0.0.1:%d" % args.port
-    node = ChordNode(address, node_id=args.node_id)
+    node = ChordNode(address, node_id=args.node_id,
+                     race_window=args.race_window)
 
     server = RPCServer(("127.0.0.1", args.port), allow_none=True,
                        logRequests=False)
@@ -308,13 +387,17 @@ def main():
     else:
         node.create()
 
-    # Stage 3 replaces this idle loop with the stabilize / fix_fingers
-    # threads.  time.sleep is used rather than a blocking wait because it is
-    # reliably interruptible by Ctrl+C on Windows.
+    node.start_background()
+
+    # The main thread has nothing left to do but must stay alive: when it
+    # returns the process exits and every daemon thread is killed.
+    # time.sleep is used rather than a blocking wait because it is reliably
+    # interruptible by Ctrl+C on Windows.
     try:
         while True:
             time.sleep(0.5)
     except KeyboardInterrupt:
+        node.stop()
         node.log("shutting down")
 
 
