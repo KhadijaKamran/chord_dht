@@ -177,3 +177,99 @@ boundary, `create()` and `join()`, a `--port/--join/--id` CLI, and
   arrive — the setup for Stages 3–5.
 - **`successor_list` is not maintained yet**, so `client.py` still shows the
   initial value (the node's own ref). Stage 6 fills it in.
+
+### Spoken version: how the RPC layer works
+
+> Each node is its own OS process, so one node can't touch another's memory.
+> The only way they talk is over the network, and I used XML-RPC from the
+> standard library.
+>
+> On the calling side I make a `ServerProxy` pointed at the other node's
+> address. It has no methods of its own — when I write
+> `proxy.find_successor(42)`, it intercepts that attribute access, turns the
+> method name and arguments into a small XML document, POSTs it over HTTP,
+> blocks until the reply arrives, and parses the reply back into Python
+> values. On the receiving side each node runs a `SimpleXMLRPCServer` doing
+> the mirror image: it parses the XML into a name and arguments, looks the
+> name up in a table I filled with `register_function`, calls my function on
+> a fresh thread, and encodes the return value back into XML.
+>
+> I wrote none of that encoding. The only thing I added is a `pack`/`as_ref`
+> pair, because my `NodeRef` namedtuple isn't a type XML-RPC recognises — it
+> dispatches on the exact type, so a tuple subclass isn't matched. That was
+> my first real bug.
+>
+> The point I'd actually make is this: RPC's whole purpose is to make a
+> remote call *look* local, and that's exactly what makes it dangerous. One
+> line — `call(ref, "find_successor", key)` — reads like a function call, but
+> it's a TCP connection, two XML documents, and another process's thread
+> scheduler. It can take hundreds of milliseconds, it can hang forever, or it
+> can fail outright. Every concurrency bug in this project came from that
+> line being treated as cheap and reliable. Which is why the rule I ended up
+> with is: never hold a lock across it.
+
+### The round trip, in full
+
+```
+OUR PROCESS (caller)                     NODE 5001 (callee)
+────────────────────                     ──────────────────
+call(ref, "find_successor", 42)
+  proxy.find_successor(42)
+    (1) Python args -> XML
+    (2) HTTP POST   ───────────────────>  (3) receives the POST
+                                          (4) XML -> Python
+                                              name = "find_successor"
+                                              args = (42,)
+                                          (5) look name up in the dict
+                                              filled by register_function
+                                          (6) call it on a NEW thread,
+                                              named rpc-7:
+                                                wrapper(42)
+                                                  pack(node.find_successor(42))
+                                          (7) Python -> XML
+    (9) XML -> Python <─────────────────  (8) HTTP response
+        [55, "127.0.0.1:5002"]
+  as_ref(...) -> NodeRef(55, "...")
+```
+
+Steps 1, 2, 8, 9 are `ServerProxy`. Steps 3, 4, 5, 7 are
+`SimpleXMLRPCServer`. We wrote only step 6, plus `pack`/`as_ref`. There is no
+XML document stored anywhere — each one is built in memory for a single call
+and discarded.
+
+### The three ways a remote call fails
+
+Worth memorising, because the exception type tells you which problem you have:
+
+| What you see | What it means | Where it is handled |
+| --- | --- | --- |
+| `xmlrpc.client.Fault` | the other node ran our code and it raised *there*; the server packaged the exception into a `<fault>` reply and `ServerProxy` re-raised it locally | fix the bug — this is how BUG-1 appeared |
+| `ConnectionRefusedError` | nothing is listening on that port — the node is dead or never started | Stage 6: treat as a dead node |
+| nothing — it just hangs | the node is listening but slow, or its handler is stuck | Stage 6: socket timeout |
+
+A remote exception arriving as a local exception is RPC disguising distance
+again: the traceback points at our `call()` line, which is where the error
+*surfaced*, not where it *happened*.
+
+### Python syntax worth being able to explain
+
+- **`*args` in a `def` collects**; **`*args` in a call spreads.** Same symbol,
+  opposite directions. `call(ref, method, *args)` collects whatever arguments
+  arrive; `getattr(proxy, method)(*args)` spreads them back out. That is how
+  one function forwards any method with any number of arguments.
+- **`getattr(obj, "name")` is `obj.name` with the name as a string**, so the
+  name can come from a variable. It returns the method *without* calling it —
+  hence the two sets of brackets in `getattr(proxy, method)(*args)`.
+- **`ServerProxy` has no methods.** Python calls `__getattr__` as a last
+  resort when an attribute is missing, and `ServerProxy` uses that hook to
+  record whatever name you asked for. `proxy.banana` succeeds locally; it only
+  fails when called, from the far end.
+- **A closure** is an inner function that keeps access to the outer
+  function's variables after the outer one has returned. `rpc_method(fn)`
+  returns `wrapper`, and `wrapper` still knows what `fn` is.
+- **Why a wrapper rather than calling the method directly:** we are not
+  calling it, we are handing it to the server to call later. Registering the
+  bare method crashes (BUG-1), and putting `pack` inside the method would
+  break local callers — `find_successor` is called both remotely *and* by our
+  own code, which wants a real `NodeRef`. The wrapper is the only code that
+  knows the call came from the wire.
