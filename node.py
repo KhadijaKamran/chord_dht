@@ -81,7 +81,7 @@ def call(ref, method, *args):
     """Invoke `method` on the node identified by `ref`, over XML-RPC."""
     with xmlrpc.client.ServerProxy("http://%s/" % ref.address,
                                    allow_none=True) as proxy:
-        return getattr(proxy, method)(*args)
+        return getattr(proxy, method)(*args) # real tcp handshake, can block or give error
 
 
 def as_ref(value):

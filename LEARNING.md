@@ -251,6 +251,80 @@ A remote exception arriving as a local exception is RPC disguising distance
 again: the traceback points at our `call()` line, which is where the error
 *surfaced*, not where it *happened*.
 
+### What a node's state is, and what actually needs a lock
+
+Seven attributes, and the split between them is the answer to "what does your
+lock protect?":
+
+| Attribute | Changes after startup? | Needs protecting? |
+| --- | --- | --- |
+| `address`, `id`, `ref` | never — set in `__init__` | **no**, any thread may read freely |
+| `successor` | constantly | **yes** |
+| `predecessor` | constantly | **yes** |
+| `finger` | constantly | **yes** |
+| `successor_list` | constantly (Stage 6) | **yes** |
+
+Two defaults carry weight: `successor = self.ref` (a lone node is its own
+successor, so `in_half_open(key, n, n)` hits the whole-ring case and it claims
+every key) and `predecessor = None` (a node cannot guess its predecessor —
+someone must `notify` it), which is why `allow_none=True` is needed on the
+wire.
+
+### Two bugs immutability prevents (not one)
+
+`self.finger = [self.ref] * M` puts the **same object** in all six slots.
+
+| Bug | Threads needed | What goes wrong |
+| --- | --- | --- |
+| Aliasing | 1 | if `NodeRef` were mutable, `self.finger[3].id = 55` would change *all six* fingers, because all six slots are one object. Routing collapses — every key forwards to the same node. |
+| Torn read | 2 | a reader catches the object between two field writes and sees a new id with an old address: a node that never existed. |
+
+Because `NodeRef` is immutable the only way to change a finger is
+`self.finger[3] = NodeRef(...)` — replace the slot, never touch the object —
+and both bugs become impossible to write.
+
+### Check-then-act: the race already sitting in `notify`
+
+`notify` reads, checks, then writes:
+
+```python
+pred = self.predecessor                                   # READ
+if pred is None or in_open(ref.id, pred.id, self.id):     # CHECK
+    self.set_predecessor(ref)                             # WRITE
+```
+
+In the ring `23 -> 24 -> 55 -> 23`, node 24's predecessor should be 23, and
+that guard is *correct*: `in_open(55, 23, 24)` is `False`, so a `notify(55)`
+would be rejected. But with two request threads and no lock:
+
+```
+X: reads self.predecessor            -> 24
+Y: reads self.predecessor            -> 24
+Y: logs  "predecessor 24 -> 55"
+X: logs  "predecessor 24 -> 23"
+X: writes self.predecessor = 23
+Y: writes self.predecessor = 55
+```
+
+Both threads evaluated the guard against the stale value 24, so both passed,
+and node 24 ends up with the wrong predecessor — **a wrong pointer produced by
+a correct check**. That is a *check-then-act race*: the condition was true when
+checked and false by the time it was acted on. The check is not wrong, it is
+stale. The GIL does not help: it guarantees one bytecode at a time, not that
+three lines run together.
+
+Note the log in that trace ends with `predecessor 24 -> 23` while the real
+value is 55 — **the log lies about the current state**. Since logs are this
+project's only diagnostic instrument, that is the worst available failure.
+(`logging` itself is thread-safe and never interleaves mid-line; the unsafe
+part is our read-log-write sequence around it.)
+
+This fixes the shape of the Stage 5 fix: a lock around the *write* alone is
+useless. The read, the check and the write must happen inside one lock hold.
+And when a remote call sits in the middle of that sequence — exactly
+`stabilize`'s shape — we cannot hold the lock across it, so we must re-read and
+**re-check** after re-acquiring.
+
 ### Recursive vs iterative lookup, and why it decides our failure behaviour
 
 `find_successor` forwards **recursively**: node A asks node B, B asks C, C
