@@ -1,16 +1,18 @@
 """
 node.py -- a single Chord DHT node.
 
-Stage 3: each node is its own process with an XML-RPC server, nodes can join
-a ring, and background threads repair the ring on a timer.  Still NO LOCKS,
-deliberately -- this version is where we go looking for a real race.
+Stage 4: one lock per node, applied the obvious way -- every method that
+touches state wraps its body in `with self.lock:`, including stabilize, where
+the lock ends up held across two remote calls.  This version DEADLOCKS on
+purpose.  Stage 5 fixes it.
 
     python node.py --port 5001                          # start a new ring
     python node.py --port 5004 --join 127.0.0.1:5001    # join that ring
-    python node.py --port 5004 --join ... --race-window 0.3   # widen races
+    python node.py --port 5001 --race-window 0.5 --dump-after 10
 """
 
 import argparse
+import faulthandler
 import hashlib
 import itertools
 import logging
@@ -139,6 +141,16 @@ class ChordNode:
         self.finger = [self.ref] * M        # finger[i] covers id + 2**i
         self.successor_list = [self.ref]    # up to SUCCESSOR_LIST_LEN entries
 
+        # One lock for all four mutable fields above.  STAGE 4 applies it the
+        # obvious way -- wrap every method that touches state -- which is
+        # exactly the mistake we want to see fail.
+        #
+        # RLock, not Lock: fix_fingers_once holds this and then calls
+        # find_successor, which wants it again on the SAME thread.  A plain
+        # Lock self-deadlocks there (BUG-4).  RLock allows the re-entry --
+        # and fixes nothing else, as BUG-5 shows.
+        self.lock = threading.RLock()
+
         # ---- background thread bookkeeping ---------------------------
         self.stop_event = threading.Event()  # set once, to stop every loop
         self._next_finger = -1               # fix_fingers works round robin
@@ -177,26 +189,39 @@ class ChordNode:
     # ---- RPC methods: plain reads -------------------------------------
 
     def get_successor(self):
-        return self.successor
+        with self.lock:
+            return self.successor
 
     def get_predecessor(self):
-        return self.predecessor
+        with self.lock:
+            return self.predecessor
 
     def ping(self):
-        """Liveness check.  Returns our id, so the caller learns who we are."""
+        """Liveness check.  Returns our id, so the caller learns who we are.
+
+        Deliberately takes no lock: `id` is immutable, and a liveness check
+        that can block behind other work is useless as a liveness check.
+        """
         return self.id
 
     def get_state(self):
-        """Everything a human or a test wants to see, as plain data."""
-        return {
-            "id": self.id,
-            "address": self.address,
-            "successor": list(self.successor),
-            "predecessor": list(self.predecessor) if self.predecessor else None,
-            "successor_list": [list(r) for r in self.successor_list],
-            "fingers": [[i, (self.id + 2 ** i) % RING, self.finger[i].id]
-                        for i in range(M)],
-        }
+        """Everything a human or a test wants to see, as plain data.
+
+        Under the lock, so an observer gets all four fields from the same
+        instant instead of a torn mixture (which is what produced the
+        "visited 4 of 3" nonsense from client.py's ring check).
+        """
+        with self.lock:
+            return {
+                "id": self.id,
+                "address": self.address,
+                "successor": list(self.successor),
+                "predecessor": (list(self.predecessor)
+                                if self.predecessor else None),
+                "successor_list": [list(r) for r in self.successor_list],
+                "fingers": [[i, (self.id + 2 ** i) % RING, self.finger[i].id]
+                            for i in range(M)],
+            }
 
     # ---- RPC methods: lookup ------------------------------------------
 
@@ -217,17 +242,20 @@ class ChordNode:
         if key == self.id:
             return self.ref                 # we own our own id
 
-        succ = self.successor
-        # Is key in the arc we are directly responsible for handing off?
-        if in_half_open(key, self.id, succ.id):
-            return succ
+        # STAGE 4 BUG: the lock is held across a remote call.
+        with self.lock:
+            succ = self.successor
+            # Is key in the arc we are directly responsible for handing off?
+            if in_half_open(key, self.id, succ.id):
+                return succ
 
-        nxt = self.closest_preceding_finger(key)
-        if nxt.id == self.id:
-            return succ                     # no better hop; stop here
-        # Recursive forwarding: we ask nxt and pass its answer back.  Note
-        # that our request thread stays blocked while nxt works.
-        return as_ref(call(nxt, "find_successor", key))
+            nxt = self.closest_preceding_finger(key)
+            if nxt.id == self.id:
+                return succ                 # no better hop; stop here
+            # Recursive forwarding: we ask nxt and pass its answer back.  Our
+            # request thread stays blocked while nxt works -- and we are still
+            # holding this node's lock the whole time.
+            return as_ref(call(nxt, "find_successor", key))
 
     # ---- RPC methods: ring membership ---------------------------------
 
@@ -235,12 +263,14 @@ class ChordNode:
         """Someone claims to be our predecessor.  Believe them if they are
         closer to us than whoever we currently think it is."""
         ref = as_ref(value)
-        pred = self.predecessor                                 # READ
-        if pred is None or in_open(ref.id, pred.id, self.id):   # CHECK
-            # Several request threads can be inside these three lines at once,
-            # all having read the same `pred`.  Nothing stops them.
-            time.sleep(self.race_window)
-            self.set_predecessor(ref)                           # WRITE
+        # The lock now covers read, check and write as one unit, which is
+        # what fixes Stage 3's BUG-3.  There is no remote call in here, so
+        # this particular use of the lock is correct.
+        with self.lock:
+            pred = self.predecessor                                 # READ
+            if pred is None or in_open(ref.id, pred.id, self.id):   # CHECK
+                time.sleep(self.race_window)
+                self.set_predecessor(ref)                           # WRITE
 
     # ---- joining ------------------------------------------------------
 
@@ -274,30 +304,42 @@ class ChordNode:
     # from here on the node's state is being rewritten while requests arrive.
 
     def stabilize_once(self):
-        """Verify our successor, and make sure it points back at us."""
-        succ = self.successor                                   # READ
-        x = as_ref(call(succ, "get_predecessor"))               # remote call
+        """Verify our successor, and make sure it points back at us.
 
-        # If somebody sits between us and our successor, they joined after we
-        # set our pointer and we have been skipping over them.
-        if x is not None and in_open(x.id, self.id, succ.id):   # CHECK
-            time.sleep(self.race_window)
-            self.set_successor(x)                               # WRITE
-            succ = x
+        STAGE 4 BUG: the entire body runs under the lock, including two
+        remote calls.  This looks like the careful thing to do -- the whole
+        read-check-write really is one atomic unit now -- and it is how the
+        node deadlocks.
+        """
+        with self.lock:
+            succ = self.successor                               # READ
+            time.sleep(self.race_window)                        # widen overlap
+            x = as_ref(call(succ, "get_predecessor"))           # REMOTE
 
-        # Either way, tell our successor we exist, so it can point back.
-        call(succ, "notify", list(self.ref))
+            # If somebody sits between us and our successor, they joined
+            # after we set our pointer and we have been skipping over them.
+            if x is not None and in_open(x.id, self.id, succ.id):
+                self.set_successor(x)
+                succ = x
+
+            # Either way, tell our successor we exist.
+            call(succ, "notify", list(self.ref))                # REMOTE
 
     def fix_fingers_once(self):
         """Refresh one finger entry per pass, round robin.
 
         Fingers are only an optimisation, so repairing them slowly is fine:
         a stale finger costs hops, never correctness.
+
+        STAGE 4 BUG: holds the lock, then calls find_successor, which wants
+        the same lock.  threading.Lock is not reentrant, so this thread waits
+        for a lock it is holding itself.
         """
-        self._next_finger = (self._next_finger + 1) % M
-        i = self._next_finger
-        start = (self.id + 2 ** i) % RING
-        self.finger[i] = self.find_successor(start)
+        with self.lock:
+            self._next_finger = (self._next_finger + 1) % M
+            i = self._next_finger
+            start = (self.id + 2 ** i) % RING
+            self.finger[i] = self.find_successor(start)
 
     def _loop(self, name, once, interval):
         """Call `once` every `interval` seconds until stop_event is set.
@@ -358,6 +400,10 @@ def main():
                         metavar="SECONDS", dest="race_window",
                         help="diagnostic: pause between a check and its write "
                              "to widen a race (e.g. 0.3)")
+    parser.add_argument("--dump-after", type=float, default=0.0,
+                        metavar="SECONDS", dest="dump_after",
+                        help="diagnostic: print a traceback for every thread "
+                             "every SECONDS, to see where they are stuck")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, stream=sys.stdout,
@@ -386,6 +432,15 @@ def main():
         node.join(args.join)
     else:
         node.create()
+
+    # Python's built-in thread dump.  dump_traceback_later is the portable
+    # way to trigger one: signal-based dumps do not work on Windows.  With
+    # repeat=True it fires over and over, so a stuck thread can be seen to be
+    # stuck at the *same* line minutes later -- which is how you tell a
+    # deadlock from something merely slow.
+    if args.dump_after:
+        faulthandler.dump_traceback_later(args.dump_after, repeat=True,
+                                          file=sys.stderr)
 
     node.start_background()
 

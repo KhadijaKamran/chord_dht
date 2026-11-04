@@ -547,3 +547,100 @@ Node 24 set its predecessor to itself. Not a bug: while it was alone, its
 successor was itself, so `stabilize` sent `notify` to *itself* over a real
 XML-RPC call to its own port — and for a one-node ring, predecessor == self is
 correct. Worth recognising so it does not get written up as a defect.
+
+(That same self-call turns out to be the thing that deadlocks the node in
+Stage 4. Worth noticing twice.)
+
+## Stage 4 — Naive locking, and two deadlocks  `[v2-naive-lock]`
+
+**Built:** one lock per node, applied the obvious way — every method that
+touches state wraps its body in `with self.lock:` — plus `--dump-after`,
+which calls `faulthandler.dump_traceback_later(..., repeat=True)`.
+
+**Result:** two separate deadlocks, BUG-4 and BUG-5. With this code a ring
+can never form at all.
+
+### Reading a `faulthandler` dump
+
+```
+--dump-after 5     # print a traceback for every thread, every 5 seconds
+```
+
+`faulthandler` is in the standard library. The usual trick —
+`faulthandler.register(signal.SIGUSR1)` — does not work on Windows, so
+`dump_traceback_later(timeout, repeat=True)` is the portable way to get a
+thread dump out of a wedged process.
+
+How to read one:
+
+- **Each `Thread 0x...` block is one thread**, innermost frame first. Our own
+  frames are the `node.py` lines; everything below is the library.
+- **The top frame tells you what it is waiting for.** `with self.lock:` means
+  waiting on the mutex. `socket.py ... readinto` means waiting on the
+  network. `selectors.py ... _select` means an idle accept loop, which is
+  healthy.
+- **Exactly one thread should be holding the lock.** Find the thread whose
+  top frame is *not* a lock acquire — that is the holder, and whatever it is
+  blocked on is the root cause.
+- **Compare consecutive dumps.** Identical dumps minutes apart prove a
+  deadlock; shifting line numbers mean it is merely slow. This is the single
+  most useful property of `repeat=True`.
+
+### BUG-4: `Lock` vs `RLock`
+
+`fix_fingers_once` took the lock and then called `find_successor`, which takes
+the same lock on the same thread. `threading.Lock` tracks no owner, so the
+second `acquire()` blocks — a thread waiting for a lock it already holds. The
+dump showed it in two frames:
+
+```
+node.py:241 in find_successor     <- with self.lock:
+node.py:337 in fix_fingers_once   <- self.find_successor(start)
+```
+
+`threading.RLock` records the owning thread and a recursion count, so the same
+thread may re-enter. Switching fixed it.
+
+### BUG-5: why `RLock` fixes nothing that matters
+
+The first node in a ring is **its own successor**. So its first `stabilize`
+pass holds its own lock and sends `get_predecessor` to its own port. That
+request arrives on an `rpc-N` thread — **a different thread** — which needs
+the same lock.
+
+> `RLock` permits re-entry by the **owning thread**. An RPC to yourself is not
+> the owning thread. So `RLock` is irrelevant here.
+
+The dump shows the whole cycle in one screen:
+
+```
+Thread A:  node.py:214 in get_state         <- blocked on the lock (our client)
+Thread B:  node.py:196 in get_predecessor   <- blocked on the lock
+Thread C:  node.py:196 in get_predecessor   <- blocked on the lock
+Thread D:  node.py:338 in fix_fingers_once  <- blocked on the lock
+Thread E:  socket.py:704 in readinto
+           node.py:88  in call
+           node.py:317 in stabilize_once    <- HOLDS the lock
+```
+
+One holder, blocked on a socket. Four waiters. And this is **deterministic** —
+not a race — so it reproduces every time, with any `--race-window`.
+
+### The rule this produces
+
+> **Never hold a lock across a remote call.**
+
+Not "be careful with locks", not "use the right lock type". The lock is local
+and the wait is remote, so the thing you are waiting for is outside the
+authority of the thing you are holding. From inside either process nothing
+looks wrong — each just has a thread waiting on the network.
+
+Note which uses of the lock in Stage 4 are *correct*: `notify`, `get_state`,
+`get_successor`, `get_predecessor`. They hold the lock over local work only,
+and they are what actually fixed Stage 3's BUG-3. The problem is never the
+lock — it is its **scope**.
+
+And one deliberate exception: `ping` takes **no** lock. It only reads the
+immutable `id`, and a liveness check that can queue behind other work is
+useless as a liveness check. In Stage 6 that becomes load-bearing: `ping` has
+to answer even when a node is busy, or we would declare healthy nodes dead.

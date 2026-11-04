@@ -143,9 +143,96 @@ Template for each entry:
   - `get_state` tears across the same fields (four separate reads), so the
     Stage 7 test cannot trust what it sees.
 
-- **Lesson:** a correct validity check gives no protection if the state it
+- **Lesson (BUG-3):** a correct validity check gives no protection if the state it
   checked can change before the write. "Read, decide, write" must be one
   atomic unit, not three statements that happen to be adjacent. And log the
   value you *decided against*, not a fresh read — otherwise the log describes
   a transition that never happened. Here that flaw was a gift: a log line
   showing a state change the code forbids is unambiguous proof of a race.
+
+## BUG-4 — `threading.Lock` is not reentrant: a one-thread self-deadlock (Stage 4)
+
+- **Symptom:** with one lock per node applied to every method that touches
+  state, both nodes froze about one second after starting. No log lines after
+  the first, and `client.py` never returned.
+- **How we noticed:** `--dump-after 12` (which calls
+  `faulthandler.dump_traceback_later(..., repeat=True)`). Node 24's dump:
+
+  ```
+  Thread 0x00001398 (most recent call first):
+    File "node.py", line 241 in find_successor      <- with self.lock:
+    File "node.py", line 337 in fix_fingers_once    <- self.find_successor(start)
+    File "node.py", line 348 in _loop
+
+  Thread 0x00000f64 (most recent call first):
+    File "node.py", line 309 in stabilize_once      <- with self.lock:
+    File "node.py", line 348 in _loop
+  ```
+
+  Two dumps six seconds apart were **byte-identical**, which is what
+  distinguishes a deadlock from something merely slow.
+- **Root cause:** `fix_fingers_once` acquired the lock and then called
+  `find_successor`, which tries to acquire *the same lock on the same
+  thread*. `threading.Lock` has no notion of an owner — a second `acquire()`
+  blocks regardless of who holds it. So the `fix_fingers` thread waited
+  forever for a lock it was holding itself. `stabilize` then blocked on that
+  never-released lock, and every request thread after it.
+- **Fix:** `threading.RLock()` — a reentrant lock, which records its owning
+  thread and a recursion count, so the same thread may re-acquire it.
+- **Lesson:** the moment a locked method calls another locked method of the
+  same object, a plain `Lock` self-deadlocks. Either use `RLock`, or keep
+  locking out of the public methods and put it in one place at the top.
+  Note what the dump gave us: the exact two lines, and the fact that the
+  waiting thread *was* the holding thread — visible immediately from the call
+  stack.
+
+## BUG-5 — a node deadlocks against itself over the loopback (Stage 4)
+
+- **Symptom:** with `RLock`, BUG-4 was gone and the nodes still froze about a
+  second after start, permanently. `python client.py state 127.0.0.1:5001`
+  hung with no output and had to be killed. `faulthandler` produced **7
+  identical dumps on node 24 and 6 on node 23 across ~25 seconds**.
+- **How we noticed:** node 24's final dump, trimmed to our own frames:
+
+  ```
+  Thread 0x00003a94:  node.py:214 in get_state          <- with self.lock:   (our client)
+  Thread 0x0000242c:  node.py:196 in get_predecessor    <- with self.lock:
+  Thread 0x00005638:  node.py:196 in get_predecessor    <- with self.lock:
+  Thread 0x00003524:  node.py:338 in fix_fingers_once   <- with self.lock:
+  Thread 0x00004594:  socket.py:704 in readinto
+                      node.py:88  in call
+                      node.py:317 in stabilize_once     <- HOLDS the lock
+  Thread 0x00003320:  selectors.py:315 in _select       <- rpc-accept, healthy
+  ```
+
+  One thread holds the lock and is blocked in `recv()` on a socket. Four
+  threads are blocked trying to acquire that lock. Node 23's dump is the same
+  shape: its `stabilize` is at `node.py:317` in `readinto`, holding node 23's
+  lock, waiting on node 24.
+- **Root cause:** `stabilize_once` holds the lock across two remote calls.
+  The first node in a ring is **its own successor**, so its very first
+  `stabilize` pass sends `get_predecessor` to *its own port* while holding its
+  own lock. That request arrives on a **different thread** (`rpc-N`), which
+  needs the same lock. `RLock` permits re-entry only by the *owning thread*,
+  and an RPC to yourself is a different thread — so it blocks. `stabilize`
+  waits for a reply that its own blocked handler will never produce.
+
+  This is **deterministic, not a race**: a lone node deadlocks on its first
+  pass every single time, regardless of `--race-window`. Node 23 is then
+  collateral — its `stabilize` blocks on node 24 while holding node 23's own
+  lock, so node 23 dies too, and a client request to either node hangs.
+- **Honest note:** the classic mutual deadlock (A waits on B's lock while B
+  waits on A's) is the *same mechanism* and we never reached it, because the
+  single-node self-deadlock fires first and is deterministic. That makes the
+  bug worse than the textbook version: you do not need two nodes to
+  reproduce it, and with this code a ring can never even form.
+- **Fix:** Stage 5 — never hold the lock across a remote call. Copy what we
+  need under the lock, release it, make the call, re-acquire, re-check that
+  nothing changed, then write.
+- **Lesson:** **`RLock` fixes same-thread re-entry; it does nothing here,
+  because the thread that needs the lock is a different thread.** The real
+  rule is about scope, not lock type: a lock may be held across work you
+  control and bounded, never across an operation whose completion depends on
+  another process. A local mutex plus a remote wait is a cycle you cannot see
+  from inside either process — each one just looks like a thread waiting on
+  the network.
