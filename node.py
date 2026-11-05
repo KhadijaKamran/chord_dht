@@ -14,6 +14,7 @@ call, which is what removes both the Stage 3 races and the Stage 4 deadlocks.
 import argparse
 import faulthandler
 import hashlib
+import http.client
 import itertools
 import logging
 import socketserver
