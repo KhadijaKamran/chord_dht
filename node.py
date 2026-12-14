@@ -1,14 +1,6 @@
 """
 node.py -- a single Chord DHT node.
 
-Stage 5: one lock per node, held only over local work.  Every operation that
-needs a remote call does: copy state under the lock, release, call, re-acquire,
-re-check that nothing moved, then write.  No lock is ever held across a remote
-call, which is what removes both the Stage 3 races and the Stage 4 deadlocks.
-
-    python node.py --port 5001                          # start a new ring
-    python node.py --port 5004 --join 127.0.0.1:5001    # join that ring
-    python node.py --port 5001 --race-window 0.5 --dump-after 10
 """
 
 import argparse
@@ -21,6 +13,7 @@ import socketserver
 import sys
 import threading
 import time
+from typing import Never
 import xmlrpc.client
 from collections import namedtuple
 from xmlrpc.server import SimpleXMLRPCServer
@@ -130,15 +123,17 @@ def rpc_method(fn):
 
 class ChordNode:
     def __init__(self, address, node_id=None, race_window=0.0):
+        # written once ant thread reads freely 
         self.address = address
-        # node_id is an override for tests and demos, so we can build a ring
-        # with chosen IDs.  Real nodes hash their own address.
         self.id = hash_id(address) if node_id is None else node_id
         self.ref = NodeRef(self.id, self.address)
 
         # ---- all of the node's ring state ----------------------------
-        self.successor = self.ref           # alone in the ring: own successor
-        self.predecessor = None             # unknown until someone notifies us
+        self.successor = self.ref           # one writer, the `stabilize` thread
+        self.predecessor = None             # **many** writers: every inbound `notify` 
+        # runs on its own `rpc-N` thread, and during a join burst several arrive at once. 
+        # Causing races.
+
         self.finger = [self.ref] * M        # finger[i] covers id + 2**i
         self.successor_list = [self.ref]    # up to SUCCESSOR_LIST_LEN entries
 
@@ -242,10 +237,6 @@ class ChordNode:
 
     def find_successor(self, key):
         """The node responsible for key: the first node at or after key.
-
-        Read-only, so it needs the copy/release half of the pattern but no
-        re-check: there is nothing to write, and an answer computed from a
-        slightly old snapshot is ordinary staleness, which stabilize fixes.
         """
         if key == self.id:
             return self.ref                 # we own our own id
@@ -263,6 +254,9 @@ class ChordNode:
         # Lock released.  Recursive forwarding happens with nothing held, so a
         # slow or stuck peer costs us one thread, not the whole node.
         return as_ref(call(nxt, "find_successor", key))
+
+#**The rule:** a lock may be held across work you control and that is bounded.
+#Never across an operation whose completion depends on another process.
 
     # ---- RPC methods: ring membership ---------------------------------
 
@@ -434,6 +428,9 @@ def main():
                         metavar="SECONDS", dest="dump_after",
                         help="diagnostic: print a traceback for every thread "
                              "every SECONDS, to see where they are stuck")
+    parser.add_argument("--interval", type=float, default=1.0,
+                        metavar="SECONDS",
+                        help="seconds between stabilize/fix_fingers passes")
     args = parser.parse_args()
 
     logging.basicConfig(level=logging.INFO, stream=sys.stdout,
@@ -475,7 +472,7 @@ def main():
     else:
         node.create()
 
-    node.start_background()
+    node.start_background(args.interval)
 
     # The main thread has nothing left to do but must stay alive: when it
     # returns the process exits and every daemon thread is killed.
