@@ -1,4 +1,4 @@
-# INTERVIEW_NOTES.md
+# iNOTES.md
 
 Speaking notes. `demo.md` has the commands; this has the words.
 
